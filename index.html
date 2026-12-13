@@ -471,24 +471,50 @@ async function pickAt(pos) {
     carto = C.Cartographic.fromCartesian(c3b);
   }
   const lon = C.Math.toDegrees(carto.longitude), lat = C.Math.toDegrees(carto.latitude);
-  await showInfo(lon, lat);
+  await showInfo(lon, lat, PHOTO ? carto.height : null);
 }
 
-async function showInfo(lon, lat) {
+async function showInfo(lon, lat, pickH) {
   clearSel(); xray = false; selFloor = -1;
   $('info').classList.remove('hidden');
   $('iTitle').textContent = 'Looking up…'; $('iSub').textContent = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
   $('iBody').innerHTML = '<p class="muted"><span class="spin"></span> Reading City of Calgary records…</p>';
   const P = `'POINT (${lon} ${lat})'`;
   const since = new Date(Date.now() - 90 * 864e5); const sinceS = `${since.getFullYear()}-${String(since.getMonth() + 1).padStart(2, '0')}-${String(since.getDate()).padStart(2, '0')}T00:00:00`;
-  const [bl, as, lu, cm, pm] = await Promise.all([
+  let [bl, as, lu, cm, pm] = await Promise.all([
     q('cchr-krqg', { select: 'struct_id,stage,polygon,grd_elev_min_z,rooftop_elev_z', where: `intersects(polygon,${P})`, limit: 1 }),
     q('4bsw-nn7w', { select: 'address,assessed_value,assessment_class_description,comm_code,comm_name,year_of_construction,land_use_designation,sub_property_use,land_size_sm,roll_year', where: `intersects(multipolygon,${P})`, limit: 500 }),
     q('qe6k-p9nh', { select: 'lu_code,description,major', where: `intersects(multipolygon,${P})`, limit: 1 }),
     q('surr-xmvs', { select: 'name,comm_code,sector,class,srg', where: `intersects(multipolygon,${P})`, limit: 1 }),
     q('c2es-76ed', { select: 'permitnum,permittype,workclass,description,issueddate,applieddate,estprojectcost,originaladdress,statuscurrent', where: `within_circle(point,${lat},${lon},40)`, order: 'applieddate DESC', limit: 6 })
   ]);
-  const b = bl[0] || null, comm = cm[0] || null;
+  let b = bl[0] || null;
+  const comm = cm[0] || null;
+  if (!b) {
+    // tapped a wall or roof edge: look for the nearest building within ~15 m, preferring one tall enough to have been hit
+    const dy = 0.000135, dx = 0.00021;
+    const box = `'POLYGON((${lon - dx} ${lat - dy}, ${lon + dx} ${lat - dy}, ${lon + dx} ${lat + dy}, ${lon - dx} ${lat + dy}, ${lon - dx} ${lat - dy}))'`;
+    const near = await q('cchr-krqg', { select: 'struct_id,stage,polygon,grd_elev_min_z,rooftop_elev_z', where: `intersects(polygon,${box})`, limit: 25 });
+    const ortho = pickH != null ? pickH - geoidN : null;
+    const scored = near.map(n => {
+      const r = n.polygon.coordinates[0], cx = r.reduce((a, p) => a + p[0], 0) / r.length, cy = r.reduce((a, p) => a + p[1], 0) / r.length;
+      const d = Math.hypot((cx - lon) * 111320 * Math.cos(lat * Math.PI / 180), (cy - lat) * 111320);
+      const tall = ortho == null || +n.rooftop_elev_z >= ortho - 3;
+      return { n, s: d + (tall ? 0 : 1000) };
+    }).sort((a, b) => a.s - b.s);
+    b = scored[0]?.n || null;
+    if (b) {
+      // re-centre the property, zoning and permit lookups on the building that was hit
+      const r = b.polygon.coordinates[0];
+      lon = r.reduce((a, p) => a + p[0], 0) / r.length; lat = r.reduce((a, p) => a + p[1], 0) / r.length;
+      const P2 = `'POINT (${lon} ${lat})'`;
+      [as, lu, pm] = await Promise.all([
+        q('4bsw-nn7w', { select: 'address,assessed_value,assessment_class_description,comm_code,comm_name,year_of_construction,land_use_designation,sub_property_use,land_size_sm,roll_year', where: `intersects(multipolygon,${P2})`, limit: 500 }),
+        q('qe6k-p9nh', { select: 'lu_code,description,major', where: `intersects(multipolygon,${P2})`, limit: 1 }),
+        q('c2es-76ed', { select: 'permitnum,permittype,workclass,description,issueddate,applieddate,estprojectcost,originaladdress,statuscurrent', where: `within_circle(point,${lat},${lon},40)`, order: 'applieddate DESC', limit: 6 })
+      ]);
+    }
+  }
   const s311 = comm ? await q('iahh-g8bj', { select: 'service_name,count(*) as n', where: `comm_code='${comm.comm_code.replace(/'/g, '')}' AND requested_date >= '${sinceS}'`, group: 'service_name', order: 'n DESC', limit: 50 }) : [];
   const prop = as[0] || null;
 
